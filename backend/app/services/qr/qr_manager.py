@@ -49,7 +49,7 @@ def decode_qr_token(token: str) -> dict:
     except Exception as exc:
         raise ValueError("Malformed QR token") from exc
 
-    if payload.get("typ") != "IRIS_QR":
+    if payload.get("typ") != "IRIS-LLM_QR":
         raise ValueError("Invalid QR token type")
     if int(payload.get("exp", 0)) < int(time.time()):
         raise ValueError("QR token expired")
@@ -61,7 +61,7 @@ async def create_rotating_qr(db: AsyncSession, class_id: str) -> dict:
     expires_at = now + settings.QR_TOKEN_TTL_SECONDS
     session_id = str(uuid.uuid4())
     payload = {
-        "typ": "IRIS_QR",
+        "typ": "IRIS-LLM_QR",
         "sid": session_id,
         "class_id": class_id,
         "iat": now,

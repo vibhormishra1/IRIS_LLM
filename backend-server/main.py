@@ -24,7 +24,7 @@ REGISTERED_DIR = "registered_faces"
 QR_TOKEN_TTL_SECONDS = 30
 HYBRID_SCAN_WINDOW = 3
 HYBRID_REQUIRED_SCANS = 2
-JWT_SECRET = os.getenv("IRIS_QR_SECRET", "iris-local-demo-secret-change-me")
+JWT_SECRET = os.getenv("IRIS-LLM_QR_SECRET", "iris-local-demo-secret-change-me")
 FALLBACK_MESSAGE = "AI verification incomplete. Please scan backup QR."
 
 # --- 1. DATABASE MANAGEMENT (OPTIMIZED) ---
@@ -203,7 +203,7 @@ def create_rotating_qr(conn: sqlite3.Connection, class_id: int) -> dict:
     now = int(time.time())
     expires_at = now + QR_TOKEN_TTL_SECONDS
     payload = {
-        "typ": "IRIS_QR",
+        "typ": "IRIS-LLM_QR",
         "sid": session_id,
         "class_id": int(class_id),
         "iat": now,
@@ -225,7 +225,7 @@ def create_rotating_qr(conn: sqlite3.Connection, class_id: int) -> dict:
 
 def verify_qr_for_student(conn: sqlite3.Connection, token: str, student_id: str) -> dict:
     payload = decode_jwt(token)
-    if payload.get("typ") != "IRIS_QR":
+    if payload.get("typ") != "IRIS-LLM_QR":
         raise ValueError("Invalid QR token type")
 
     class_id = int(payload["class_id"])
@@ -521,7 +521,7 @@ async def lifespan(app: FastAPI):
     init_db()
     yield
 
-app = FastAPI(lifespan=lifespan, title="IRIS AI Attendance")
+app = FastAPI(lifespan=lifespan, title="IRIS-LLM AI Attendance")
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
@@ -541,7 +541,7 @@ app.add_middleware(
 async def root():
     return {
         "status": "online", 
-        "system": "IRIS AI Pro", 
+        "system": "IRIS-LLM AI Pro", 
         "version": "2.0.0",
         "server_time": datetime.now().isoformat()
     }

@@ -187,7 +187,7 @@ async def attendance_chatbot(payload: ChatQuery):
             "confidence": "LOW"
         }
 
-    prompt = f"""You are the IRIS Administrative Assistant for class {payload.class_id}.
+    prompt = f"""You are the IRIS-LLM Administrative Assistant for class {payload.class_id}.
 Answer the faculty's question using ONLY the context below.
 If the answer is not in context, say: "I do not have access to that information."
 

@@ -24,7 +24,7 @@ def _send_email_sync(to_address: str, subject: str, body: str) -> bool:
     try:
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
-        msg["From"] = f"IRIS Attendance <{settings.SYSTEM_EMAIL}>"
+        msg["From"] = f"IRIS-LLM Attendance <{settings.SYSTEM_EMAIL}>"
         msg["To"] = to_address
         msg.attach(MIMEText(body, "plain"))
 

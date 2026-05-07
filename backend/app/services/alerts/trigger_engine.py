@@ -37,7 +37,7 @@ async def run_smart_triggers(db: AsyncSession, class_id: str) -> dict:
     # Trigger 1: Consecutive absences
     for case in await detect_consecutive_absences(db, class_id):
         sid = case["student_id"]
-        msg = (f"IRIS Alert: {sid} has been absent for {case['consecutive_absences']} "
+        msg = (f"IRIS-LLM Alert: {sid} has been absent for {case['consecutive_absences']} "
                f"consecutive classes in {class_id}. Last seen: {case['last_seen']}.")
         email = await _get_student_email(db, sid)
         status = "LOGGED"
@@ -52,7 +52,7 @@ async def run_smart_triggers(db: AsyncSession, class_id: str) -> dict:
         sid = risk["student_id"]
         pct = risk["attendance_pct"]
         severity = "CRITICAL" if pct < ATTENDANCE_CRITICAL_THRESHOLD else "WARNING"
-        msg = f"IRIS {severity}: {sid} attendance in {class_id} is {pct}%, below required threshold."
+        msg = f"IRIS-LLM {severity}: {sid} attendance in {class_id} is {pct}%, below required threshold."
         email = await _get_student_email(db, sid)
         status = "LOGGED"
         if email:

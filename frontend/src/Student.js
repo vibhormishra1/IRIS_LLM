@@ -553,7 +553,7 @@ function Student({ onBack, mode, onLogin, user: passedUser, showNotification }) 
 
   if (view === "menu") return (
     <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }} className="animate-fade">
-      <Header title="IRIS Student" subtitle={`Authenticated: ${student.name}`} />
+      <Header title="IRIS-LLM Student" subtitle={`Authenticated: ${student.name}`} />
       <main style={{ flex: 1, padding: '20px', display: 'flex', flexDirection: 'column', gap: '20px', paddingBottom: '100px' }}>
          {fallbackAlert && (
            <div className="glass hud-border" style={{ padding: '24px', borderRadius: '28px', background: 'rgba(245,158,11,0.14)', border: '1px solid rgba(245,158,11,0.35)' }}>

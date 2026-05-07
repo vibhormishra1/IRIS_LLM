@@ -29,7 +29,7 @@ scheduler = AsyncIOScheduler()
 async def lifespan(app: FastAPI):
     # ── STARTUP ──
     logger.info("=" * 60)
-    logger.info("IRIS — Starting up")
+    logger.info("IRIS-LLM — Starting up")
     logger.info("=" * 60)
 
     # 1. Load face embeddings into RAM cache
@@ -59,18 +59,18 @@ async def lifespan(app: FastAPI):
     scheduler.start()
     logger.info("Scheduler started — daily reports at "
                 f"{settings.DAILY_REPORT_HOUR}:{settings.DAILY_REPORT_MINUTE:02d}")
-    logger.info("IRIS is ready")
+    logger.info("IRIS-LLM is ready")
 
     yield  # ── APP RUNNING ──
 
     # ── SHUTDOWN ──
     scheduler.shutdown(wait=False)
     await engine.dispose()
-    logger.info("IRIS shut down cleanly")
+    logger.info("IRIS-LLM shut down cleanly")
 
 
 app = FastAPI(
-    title="IRIS — AI Attendance Intelligence",
+    title="IRIS-LLM — AI Attendance Intelligence",
     version="1.0.0",
     description="Deterministic attendance platform with constrained AI narration",
     lifespan=lifespan

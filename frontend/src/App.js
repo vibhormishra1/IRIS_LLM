@@ -83,7 +83,7 @@ function App() {
           fontFamily: 'system-ui',
           lineHeight: 1,
           textAlign: 'center'
-        }}>IRIS</div>
+        }}>IRIS-LLM</div>
       </div>
     );
   };
@@ -174,7 +174,7 @@ function App() {
       {view === 'gateway' && (
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '40px', zIndex: 1 }} className="animate-fade">
           <div style={{ textAlign: 'center', maxWidth: '850px', width: '100%' }}>
-            <h1 style={{ fontSize: isMobile ? 'clamp(3.5rem, 15vw, 5.5rem)' : '8.5rem', fontWeight: 950, letterSpacing: isMobile ? '-1px' : '-2px', marginBottom: '10px', color: 'var(--text-main)', lineHeight: 0.8 }}>IRIS</h1>
+            <h1 style={{ fontSize: isMobile ? 'clamp(3.5rem, 15vw, 5.5rem)' : '8.5rem', fontWeight: 950, letterSpacing: isMobile ? '-1px' : '-2px', marginBottom: '10px', color: 'var(--text-main)', lineHeight: 0.8 }}>IRIS-LLM</h1>
             <p style={{ color: 'var(--text-main)', fontSize: isMobile ? '0.7rem' : '1.1rem', fontWeight: 900, letterSpacing: isMobile ? '4px' : '8px', marginBottom: '60px', opacity: 0.9 }}>INTELLIGENT RECOGNITION SYSTEM</p>
             
             <div style={{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', gap: '25px', width: '100%', justifyContent: 'center' }}>
@@ -259,7 +259,7 @@ function App() {
       )}
 
       <footer style={{ padding: '30px 40px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', opacity: 0.4, position: 'relative', zIndex: 10 }}>
-        <div style={{ fontSize: '0.6rem', fontWeight: 900, letterSpacing: '2px' }}>© 2026 IRIS INTELLIGENT SYSTEMS</div>
+        <div style={{ fontSize: '0.6rem', fontWeight: 900, letterSpacing: '2px' }}>© 2026 IRIS-LLM INTELLIGENT SYSTEMS</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '15px' }}>
             <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: 'var(--accent-green)', boxShadow: '0 0 10px var(--accent-green)' }}></div>
             <div style={{ fontSize: '0.65rem', fontWeight: 950, letterSpacing: '1px' }}>SECURITY ACTIVE</div>

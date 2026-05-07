@@ -255,7 +255,7 @@ function Teacher({ onBack, mode, onLogin, user: passedUser, showNotification }) 
           )}
           {hybridInsight?.ai_insight && (
             <div style={{ width: '100%', marginTop: '14px', textAlign: 'left', padding: '16px', background: 'rgba(255,255,255,0.035)', border: '1px solid var(--border)', borderRadius: '18px' }}>
-              <div style={{ fontSize: '0.55rem', fontWeight: 950, letterSpacing: '2px', opacity: 0.5, marginBottom: '8px' }}>IRIS AI SUMMARY</div>
+              <div style={{ fontSize: '0.55rem', fontWeight: 950, letterSpacing: '2px', opacity: 0.5, marginBottom: '8px' }}>IRIS-LLM AI SUMMARY</div>
               <div style={{ fontSize: '0.78rem', lineHeight: 1.45, fontWeight: 700 }}>{hybridInsight.ai_insight.summary}</div>
               <div style={{ marginTop: '8px', color: 'var(--accent)', fontSize: '0.72rem', fontWeight: 900 }}>{hybridInsight.ai_insight.recommendation}</div>
             </div>

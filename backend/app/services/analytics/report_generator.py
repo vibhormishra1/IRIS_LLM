@@ -31,7 +31,7 @@ async def generate_daily_report(db: AsyncSession, class_ids: list[str] = None) -
             )
 
             stats = await get_class_attendance_stats(db, class_id, days=7)
-            prompt = f"""You are IRIS, an academic attendance reporting engine.
+            prompt = f"""You are IRIS-LLM, an academic attendance reporting engine.
 Write a structured daily attendance report. Output ONLY valid JSON. Do NOT invent statistics.
 
 DATA:

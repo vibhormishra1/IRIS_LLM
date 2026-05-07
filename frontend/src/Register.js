@@ -80,7 +80,7 @@ function Register({ onBack, initialId, showNotification }) {
           </div>
         )}
 
-        <h2 style={{ fontSize: "2rem", fontWeight: 800, marginBottom: "8px", letterSpacing: '-1px' }}>IRIS Enrollment</h2>
+        <h2 style={{ fontSize: "2rem", fontWeight: 800, marginBottom: "8px", letterSpacing: '-1px' }}>IRIS-LLM Enrollment</h2>
         <p style={{ color: "var(--text-muted)", fontSize: "0.75rem", fontWeight: 800, letterSpacing: '1px', marginBottom: "40px" }}>INTELLIGENT RECOGNITION SYSTEM</p>
 
         <div style={{ marginBottom: '10px', fontSize: '0.7rem', fontWeight: 800, color: 'var(--accent)', letterSpacing: '1px' }}>ID: {studentId}</div>

@@ -37,7 +37,7 @@ def build_insights_prompt(
     # Truncate context to prevent prompt bloat (Mistral latency grows with token count)
     context_truncated = chroma_context[:1200] if chroma_context else "No historical context."
 
-    prompt = f"""You are IRIS, an academic attendance intelligence engine.
+    prompt = f"""You are IRIS-LLM, an academic attendance intelligence engine.
 Your role: explain the attendance data provided. Do NOT invent statistics.
 If context is insufficient, state: "I do not have access to that information."
 
@@ -74,7 +74,7 @@ def build_student_prompt(
     """Prompt for student-scoped insight. Never mentions other students."""
     context_truncated = chroma_context[:800] if chroma_context else "No historical context."
 
-    return f"""You are IRIS, an academic attendance assistant.
+    return f"""You are IRIS-LLM, an academic attendance assistant.
 Analyze this student's attendance. Do NOT mention other students. Use "this student".
 
 STUDENT STATS:
