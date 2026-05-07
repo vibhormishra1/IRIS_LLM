@@ -1,8 +1,11 @@
 import sqlite3
 import os
-import random
+import time
+import hmac
+import base64
+from collections import defaultdict, deque
 from datetime import datetime
-from fastapi import FastAPI, Form, File, UploadFile
+from fastapi import FastAPI, Form, File, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from deepface import DeepFace
@@ -18,6 +21,11 @@ from PIL import Image, ImageChops, ImageEnhance
 # --- CONFIGURATION ---
 DB_PATH = "attendance.db"
 REGISTERED_DIR = "registered_faces"
+QR_TOKEN_TTL_SECONDS = 30
+HYBRID_SCAN_WINDOW = 3
+HYBRID_REQUIRED_SCANS = 2
+JWT_SECRET = os.getenv("IRIS_QR_SECRET", "iris-local-demo-secret-change-me")
+FALLBACK_MESSAGE = "AI verification incomplete. Please scan backup QR."
 
 # --- 1. DATABASE MANAGEMENT (OPTIMIZED) ---
 def get_db():
@@ -29,6 +37,314 @@ def get_db():
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=10000")
     return conn
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("utf-8")
+
+
+def _b64url_decode(value: str) -> bytes:
+    padding = "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(value + padding)
+
+
+def encode_jwt(payload: dict) -> str:
+    """Small HS256 JWT implementation to keep the offline demo dependency-free."""
+    header = {"alg": "HS256", "typ": "JWT"}
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode())
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":"), default=str).encode())
+    signing_input = f"{header_b64}.{payload_b64}".encode()
+    signature = hmac.new(JWT_SECRET.encode(), signing_input, hashlib.sha256).digest()
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(signature)}"
+
+
+def decode_jwt(token: str) -> dict:
+    try:
+        header_b64, payload_b64, signature_b64 = token.split(".")
+        signing_input = f"{header_b64}.{payload_b64}".encode()
+        expected = hmac.new(JWT_SECRET.encode(), signing_input, hashlib.sha256).digest()
+        actual = _b64url_decode(signature_b64)
+        if not hmac.compare_digest(expected, actual):
+            raise ValueError("Invalid QR signature")
+        payload = json.loads(_b64url_decode(payload_b64).decode())
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("QR token expired")
+        return payload
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Malformed QR token") from exc
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class AttendanceEngine:
+    """Deterministic 2-of-3 passive AI confidence tracker."""
+
+    def __init__(self, class_id: int):
+        self.class_id = int(class_id)
+        self.windows = defaultdict(lambda: deque(maxlen=HYBRID_SCAN_WINDOW))
+        self.confidence_scores = {}
+        self.started_at = datetime.now()
+
+    def record_scan(self, detected_students: list[str], confidence_by_student: dict[str, float] | None = None):
+        detected = {str(s).strip() for s in detected_students if str(s).strip()}
+        known = set(self.windows.keys()) | detected
+        confidence_by_student = confidence_by_student or {}
+        for student_id in known:
+            self.windows[student_id].append(student_id in detected)
+            if student_id in confidence_by_student:
+                self.confidence_scores[student_id] = max(
+                    float(confidence_by_student[student_id]),
+                    self.confidence_scores.get(student_id, 0.0),
+                )
+
+    def evaluate_student(self, student_id: str) -> dict:
+        window = list(self.windows.get(student_id, []))
+        detections = sum(1 for item in window if item)
+        confidence = "HIGH" if detections >= HYBRID_REQUIRED_SCANS else "LOW"
+        return {
+            "student_id": student_id,
+            "scan_window": window,
+            "detections": detections,
+            "confidence": confidence,
+            "score": round(self.confidence_scores.get(student_id, detections / HYBRID_SCAN_WINDOW), 4),
+            "ai_detected": detections > 0,
+        }
+
+    def high_confidence(self) -> list[str]:
+        return [sid for sid in self.windows if self.evaluate_student(sid)["confidence"] == "HIGH"]
+
+    def low_confidence(self, roster: list[str]) -> list[dict]:
+        return [self.evaluate_student(sid) for sid in roster if self.evaluate_student(sid)["confidence"] == "LOW"]
+
+    def state(self, roster: list[str] | None = None) -> dict:
+        roster = roster or list(self.windows.keys())
+        evaluated = [self.evaluate_student(sid) for sid in roster]
+        return {
+            "class_id": self.class_id,
+            "rule": "2-of-3",
+            "students": evaluated,
+            "high_confidence_count": sum(1 for item in evaluated if item["confidence"] == "HIGH"),
+            "low_confidence_count": sum(1 for item in evaluated if item["confidence"] == "LOW"),
+        }
+
+
+class WebSocketManager:
+    def __init__(self):
+        self.student_connections: dict[str, set[WebSocket]] = defaultdict(set)
+        self.teacher_connections: dict[str, set[WebSocket]] = defaultdict(set)
+
+    async def connect_student(self, student_id: str, websocket: WebSocket):
+        await websocket.accept()
+        self.student_connections[student_id].add(websocket)
+
+    async def connect_teacher(self, class_id: str, websocket: WebSocket):
+        await websocket.accept()
+        self.teacher_connections[str(class_id)].add(websocket)
+
+    def disconnect(self, bucket: dict[str, set[WebSocket]], key: str, websocket: WebSocket):
+        if key in bucket:
+            bucket[key].discard(websocket)
+            if not bucket[key]:
+                del bucket[key]
+
+    async def send_student(self, student_id: str, payload: dict):
+        dead = []
+        for websocket in list(self.student_connections.get(student_id, set())):
+            try:
+                await websocket.send_json(payload)
+            except Exception:
+                dead.append(websocket)
+        for websocket in dead:
+            self.disconnect(self.student_connections, student_id, websocket)
+
+    async def broadcast_teacher(self, class_id: str, payload: dict):
+        dead = []
+        key = str(class_id)
+        for websocket in list(self.teacher_connections.get(key, set())):
+            try:
+                await websocket.send_json(payload)
+            except Exception:
+                dead.append(websocket)
+        for websocket in dead:
+            self.disconnect(self.teacher_connections, key, websocket)
+
+
+attendance_engines: dict[int, AttendanceEngine] = {}
+ws_manager = WebSocketManager()
+
+
+def get_engine(class_id: int) -> AttendanceEngine:
+    class_key = int(class_id)
+    if class_key not in attendance_engines:
+        attendance_engines[class_key] = AttendanceEngine(class_key)
+    return attendance_engines[class_key]
+
+
+def class_roster(conn: sqlite3.Connection, class_id: int) -> list[str]:
+    cls = conn.execute("SELECT branch, semester, section FROM classes WHERE id = ?", (class_id,)).fetchone()
+    if not cls:
+        return []
+    rows = conn.execute("""
+        SELECT id FROM students
+        WHERE (branch = ? OR ? IS NULL)
+          AND (semester = ? OR ? IS NULL)
+          AND (section = ? OR ? IS NULL)
+        ORDER BY id
+    """, (cls["branch"], cls["branch"], cls["semester"], cls["semester"], cls["section"], cls["section"])).fetchall()
+    return [row["id"] for row in rows]
+
+
+def create_rotating_qr(conn: sqlite3.Connection, class_id: int) -> dict:
+    session_id = str(uuid.uuid4())
+    now = int(time.time())
+    expires_at = now + QR_TOKEN_TTL_SECONDS
+    payload = {
+        "typ": "IRIS_QR",
+        "sid": session_id,
+        "class_id": int(class_id),
+        "iat": now,
+        "exp": expires_at,
+        "nonce": str(uuid.uuid4()),
+    }
+    token = encode_jwt(payload)
+    conn.execute(
+        "INSERT INTO qr_sessions (session_id, class_id, token_hash, expires_at) VALUES (?, ?, ?, ?)",
+        (session_id, int(class_id), hash_token(token), datetime.fromtimestamp(expires_at).strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    conn.execute(
+        "UPDATE active_sessions SET secret_code = ?, last_updated = CURRENT_TIMESTAMP WHERE class_id = ? AND is_active = 1",
+        (token, int(class_id)),
+    )
+    conn.commit()
+    return {"code": token, "session_id": session_id, "expires_at": expires_at, "ttl": QR_TOKEN_TTL_SECONDS}
+
+
+def verify_qr_for_student(conn: sqlite3.Connection, token: str, student_id: str) -> dict:
+    payload = decode_jwt(token)
+    if payload.get("typ") != "IRIS_QR":
+        raise ValueError("Invalid QR token type")
+
+    class_id = int(payload["class_id"])
+    session_id = payload["sid"]
+    active = conn.execute(
+        "SELECT class_id FROM active_sessions WHERE class_id = ? AND is_active = 1",
+        (class_id,),
+    ).fetchone()
+    if not active:
+        raise ValueError("Class session is not active")
+
+    qr_session = conn.execute("""
+        SELECT session_id FROM qr_sessions
+        WHERE session_id = ? AND class_id = ? AND token_hash = ? AND expires_at > CURRENT_TIMESTAMP
+    """, (session_id, class_id, hash_token(token))).fetchone()
+    if not qr_session:
+        raise ValueError("QR token expired or rotated")
+
+    student = conn.execute("SELECT id, branch, semester, section FROM students WHERE id = ?", (student_id,)).fetchone()
+    if not student:
+        raise ValueError("Student is not enrolled")
+    if student_id not in class_roster(conn, class_id):
+        raise ValueError("Student is not enrolled in this class section")
+
+    duplicate = conn.execute("""
+        SELECT qs.scan_id
+        FROM qr_scans qs
+        JOIN qr_sessions s ON s.session_id = qs.session_id
+        WHERE s.class_id = ? AND qs.student_id = ? AND qs.verified = 1 AND qs.consumed = 1
+        LIMIT 1
+    """, (class_id, student_id)).fetchone()
+    if duplicate:
+        raise ValueError("QR already consumed for this class")
+
+    conn.execute("""
+        INSERT INTO qr_scans (session_id, student_id, verified, consumed)
+        VALUES (?, ?, 1, 1)
+    """, (session_id, student_id))
+    conn.commit()
+    return {"class_id": class_id, "session_id": session_id, "student_id": student_id}
+
+
+def finalize_reconciliation(conn: sqlite3.Connection, class_id: int) -> dict:
+    roster = class_roster(conn, class_id)
+    engine = get_engine(class_id)
+    present = []
+    absent = []
+    conflicts = []
+
+    for student_id in roster:
+        ai_eval = engine.evaluate_student(student_id)
+        qr_row = conn.execute("""
+            SELECT COUNT(*) AS total
+            FROM qr_scans qs
+            JOIN qr_sessions s ON s.session_id = qs.session_id
+            WHERE s.class_id = ? AND qs.student_id = ? AND qs.verified = 1 AND qs.consumed = 1
+        """, (class_id, student_id)).fetchone()
+        qr_verified = bool(qr_row and qr_row["total"] > 0)
+
+        if ai_eval["confidence"] == "HIGH":
+            final_status = "Present"
+            resolution_source = "AI_ONLY"
+        elif qr_verified:
+            final_status = "Present"
+            resolution_source = "HYBRID_RECONCILED"
+        else:
+            final_status = "Absent"
+            resolution_source = "UNRESOLVED_ABSENT"
+
+        if ai_eval["confidence"] == "HIGH" and not qr_verified:
+            anomaly_flag = 0
+        elif ai_eval["confidence"] == "LOW" and qr_verified:
+            anomaly_flag = 0
+        elif ai_eval["ai_detected"] and not qr_verified and final_status == "Absent":
+            anomaly_flag = 1
+            conflicts.append(student_id)
+        else:
+            anomaly_flag = 0
+
+        if final_status == "Present":
+            already_present = conn.execute("""
+                SELECT id FROM attendance_logs
+                WHERE class_id = ? AND student_id = ? AND status LIKE 'Present%'
+                LIMIT 1
+            """, (class_id, student_id)).fetchone()
+            if not already_present:
+                conn.execute(
+                    "INSERT INTO attendance_logs (class_id, student_id, status, source, confidence_score) VALUES (?, ?, ?, ?, ?)",
+                    (class_id, student_id, f"Present - {resolution_source}", resolution_source, ai_eval["score"]),
+                )
+            present.append(student_id)
+        else:
+            absent.append(student_id)
+
+        conn.execute("""
+            INSERT INTO attendance_verification_log
+                (student_id, class_id, ai_detected, ai_confidence, qr_verified, final_status, resolution_source, anomaly_flag)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            student_id,
+            class_id,
+            1 if ai_eval["ai_detected"] else 0,
+            ai_eval["confidence"],
+            1 if qr_verified else 0,
+            final_status,
+            resolution_source,
+            anomaly_flag,
+        ))
+
+    conn.commit()
+    attendance_engines.pop(int(class_id), None)
+    return {
+        "class_id": str(class_id),
+        "present": present,
+        "absent": absent,
+        "conflicts": conflicts,
+        "present_count": len(present),
+        "absent_count": len(absent),
+    }
 
 
 
@@ -96,11 +412,19 @@ def init_db():
             class_id INTEGER,
             student_id TEXT,
             status TEXT,
+            source TEXT DEFAULT 'LEGACY_QR_FACE',
+            confidence_score REAL DEFAULT 0,
             timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(class_id) REFERENCES classes(id),
             FOREIGN KEY(student_id) REFERENCES students(id)
         )
     """)
+    try:
+        columns = [column[1] for column in conn.execute("PRAGMA table_info(attendance_logs)").fetchall()]
+        if 'source' not in columns: conn.execute("ALTER TABLE attendance_logs ADD COLUMN source TEXT DEFAULT 'LEGACY_QR_FACE'")
+        if 'confidence_score' not in columns: conn.execute("ALTER TABLE attendance_logs ADD COLUMN confidence_score REAL DEFAULT 0")
+    except Exception as e:
+        print(f"WARNING:  attendance_logs migration error: {str(e)}")
     # Robust Session Table Management: Drop and recreate if schema is old (safer for session data)
     try:
         columns = [column[1] for column in conn.execute("PRAGMA table_info(active_sessions)").fetchall()]
@@ -117,6 +441,47 @@ def init_db():
             class_id INTEGER,
             is_active INTEGER DEFAULT 1,
             last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS qr_sessions (
+            session_id TEXT PRIMARY KEY,
+            class_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL,
+            expires_at TIMESTAMP NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(class_id) REFERENCES classes(id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS qr_scans (
+            scan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            student_id TEXT NOT NULL,
+            scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            verified INTEGER DEFAULT 0,
+            consumed INTEGER DEFAULT 0,
+            FOREIGN KEY(session_id) REFERENCES qr_sessions(session_id),
+            FOREIGN KEY(student_id) REFERENCES students(id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS attendance_verification_log (
+            verification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id TEXT NOT NULL,
+            class_id INTEGER NOT NULL,
+            ai_detected INTEGER DEFAULT 0,
+            ai_confidence TEXT DEFAULT 'LOW',
+            qr_verified INTEGER DEFAULT 0,
+            final_status TEXT NOT NULL,
+            resolution_source TEXT NOT NULL,
+            anomaly_flag INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(student_id) REFERENCES students(id),
+            FOREIGN KEY(class_id) REFERENCES classes(id)
         )
     """)
     
@@ -140,6 +505,10 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_student_id ON students(id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_student ON attendance_logs(student_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_class ON attendance_logs(class_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_qr_sessions_class ON qr_sessions(class_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_qr_scans_student ON qr_scans(student_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_qr_scans_session_student ON qr_scans(session_id, student_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_verification_class ON attendance_verification_log(class_id)")
     
     conn.commit()
     conn.close()
@@ -176,6 +545,26 @@ async def root():
         "version": "2.0.0",
         "server_time": datetime.now().isoformat()
     }
+
+
+@app.websocket("/ws/student/{student_id}")
+async def student_ws(websocket: WebSocket, student_id: str):
+    await ws_manager.connect_student(student_id, websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(ws_manager.student_connections, student_id, websocket)
+
+
+@app.websocket("/ws/class/{class_id}")
+async def class_ws(websocket: WebSocket, class_id: str):
+    await ws_manager.connect_teacher(class_id, websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(ws_manager.teacher_connections, str(class_id), websocket)
 
 # --- 4. TEACHER OPERATIONS ---
 @app.post("/register_teacher")
@@ -222,12 +611,21 @@ async def start_class(
         
         # SINGLE BOX: Deactivate any old sessions and start exactly one new row
         cursor.execute("UPDATE active_sessions SET is_active = 0, secret_code = NULL")
-        code = f"CLASS_VERIFY_{random.randint(1000, 9999)}"
-        cursor.execute("INSERT INTO active_sessions (secret_code, class_id, is_active) VALUES (?, ?, 1)", (code, class_id))
-        
+        cursor.execute("INSERT INTO active_sessions (secret_code, class_id, is_active) VALUES (?, ?, 1)", ("BOOTSTRAPPING", class_id))
+        qr = create_rotating_qr(conn, class_id)
+        get_engine(class_id)
+
         conn.commit()
         conn.close()
-        return {"status": "success", "class_id": str(class_id), "code": code}
+        return {
+            "status": "success",
+            "class_id": str(class_id),
+            "code": qr["code"],
+            "qr_session_id": qr["session_id"],
+            "qr_ttl": qr["ttl"],
+            "expires_at": qr["expires_at"],
+            "hybrid_rule": "2-of-3",
+        }
     except Exception as e:
         print(f"ERROR: [start_class] {str(e)}")
         return {"status": "error", "message": f"System Error: {str(e)}"}
@@ -463,13 +861,9 @@ async def generate_code():
         # SINGLE BOX: Find the ONE active session row
         session = cursor.execute("SELECT id, class_id FROM active_sessions WHERE is_active = 1 LIMIT 1").fetchone()
         if not session: return {"error": "No active class"}
-        
-        new_code = f"CLASS_VERIFY_{random.randint(1000, 9999)}"
-        # Update the SAME row instead of inserting new ones
-        cursor.execute("UPDATE active_sessions SET secret_code = ?, last_updated = CURRENT_TIMESTAMP WHERE id = ?", (new_code, session['id']))
-        
-        conn.commit()
-        return {"code": new_code}
+
+        qr = create_rotating_qr(conn, session["class_id"])
+        return qr
     finally:
         conn.close()
 
@@ -478,22 +872,51 @@ async def end_class():
     conn = get_db()
     try:
         cursor = conn.cursor()
+        active_classes = cursor.execute("SELECT class_id FROM active_sessions WHERE is_active = 1").fetchall()
+        reconciled = []
+        for row in active_classes:
+            reconciled.append(finalize_reconciliation(conn, int(row["class_id"])))
         # Kill the code and deactivate the session
         cursor.execute("UPDATE active_sessions SET is_active = 0, secret_code = NULL WHERE is_active = 1")
         conn.commit()
-        return {"status": "success", "message": "Class ended successfully"}
+        for result in reconciled:
+            await ws_manager.broadcast_teacher(result["class_id"], {"type": "CLASS_ENDED", "reconciliation": result})
+        return {"status": "success", "message": "Class ended successfully", "reconciliation": reconciled}
     finally:
         conn.close()
 
 @app.get("/validate_code")
 async def validate_code(code: str):
     conn = get_db()
-    # Ensure session is actually active
-    session = conn.execute("SELECT class_id FROM active_sessions WHERE secret_code = ? AND is_active = 1", (code,)).fetchone()
-    conn.close()
-    if session:
-        return {"status": "success", "class_id": session['class_id']}
-    return {"status": "error"}
+    try:
+        try:
+            payload = decode_jwt(code)
+            session = conn.execute(
+                "SELECT class_id FROM active_sessions WHERE class_id = ? AND is_active = 1",
+                (int(payload["class_id"]),),
+            ).fetchone()
+            if not session:
+                return {"status": "error", "message": "Class session is not active"}
+            qr_session = conn.execute("""
+                SELECT session_id FROM qr_sessions
+                WHERE session_id = ? AND class_id = ? AND token_hash = ? AND expires_at > CURRENT_TIMESTAMP
+            """, (payload["sid"], int(payload["class_id"]), hash_token(code))).fetchone()
+            if not qr_session:
+                return {"status": "error", "message": "QR expired or rotated"}
+            return {
+                "status": "success",
+                "class_id": payload["class_id"],
+                "session_id": payload["sid"],
+                "expires_at": payload["exp"],
+            }
+        except ValueError as exc:
+            # Backward compatibility for old CLASS_VERIFY codes already stored in DB.
+            session = conn.execute("SELECT class_id FROM active_sessions WHERE secret_code = ? AND is_active = 1", (code,)).fetchone()
+            if session:
+                return {"status": "success", "class_id": session['class_id'], "legacy": True}
+            return {"status": "error", "message": str(exc)}
+    finally:
+        conn.close()
 
 @app.get("/get_attendance")
 async def get_attendance():
@@ -508,18 +931,172 @@ async def get_attendance():
     conn.close()
     return {"logs": [dict(l) for l in logs]}
 
+
+@app.post("/ai_scan")
+async def ai_scan(class_id: str = Form(...), detected_students: str = Form(""), confidence_json: str = Form("{}")):
+    """
+    Lightweight hook for the passive AI pipeline.
+    detected_students: comma-separated student IDs detected in one scan.
+    confidence_json: optional {"student_id": 0.91} map from the recognizer.
+    """
+    conn = get_db()
+    try:
+        resolved_class_id = int(class_id)
+        active = conn.execute(
+            "SELECT class_id FROM active_sessions WHERE class_id = ? AND is_active = 1",
+            (resolved_class_id,),
+        ).fetchone()
+        if not active:
+            return {"status": "error", "message": "Class session is not active"}
+
+        detected = [item.strip() for item in detected_students.split(",") if item.strip()]
+        try:
+            confidence_by_student = json.loads(confidence_json or "{}")
+        except Exception:
+            confidence_by_student = {}
+
+        engine = get_engine(resolved_class_id)
+        engine.record_scan(detected, confidence_by_student)
+
+        for sid in detected:
+            conn.execute(
+                "INSERT INTO attendance_logs (class_id, student_id, status, source, confidence_score) VALUES (?, ?, ?, ?, ?)",
+                (resolved_class_id, sid, "AI Scan Detected", "AI_SCAN", float(confidence_by_student.get(sid, 0.67))),
+            )
+        conn.commit()
+
+        roster = class_roster(conn, resolved_class_id)
+        state = engine.state(roster)
+        await ws_manager.broadcast_teacher(str(resolved_class_id), {"type": "AI_SCAN_UPDATE", "state": state})
+        return {"status": "success", "state": state}
+    finally:
+        conn.close()
+
+
+@app.get("/hybrid_status")
+async def hybrid_status(class_id: str | None = None):
+    conn = get_db()
+    try:
+        if class_id is None:
+            session = conn.execute("SELECT class_id FROM active_sessions WHERE is_active = 1 LIMIT 1").fetchone()
+            if not session:
+                return {"status": "error", "message": "No active class"}
+            resolved_class_id = int(session["class_id"])
+        else:
+            resolved_class_id = int(class_id)
+
+        roster = class_roster(conn, resolved_class_id)
+        engine = get_engine(resolved_class_id)
+        qr_count = conn.execute("""
+            SELECT COUNT(DISTINCT qs.student_id) AS total
+            FROM qr_scans qs
+            JOIN qr_sessions s ON s.session_id = qs.session_id
+            WHERE s.class_id = ? AND qs.verified = 1 AND qs.consumed = 1
+        """, (resolved_class_id,)).fetchone()["total"]
+        state = engine.state(roster)
+        state.update({
+            "status": "success",
+            "roster_count": len(roster),
+            "qr_verified_count": qr_count,
+            "hybrid_recovery_rate": round((qr_count / max(len(roster), 1)) * 100, 1),
+        })
+        return state
+    finally:
+        conn.close()
+
+
+@app.post("/trigger_fallback")
+async def trigger_fallback(class_id: str = Form(...)):
+    conn = get_db()
+    try:
+        resolved_class_id = int(class_id)
+        roster = class_roster(conn, resolved_class_id)
+        engine = get_engine(resolved_class_id)
+        low_confidence = engine.low_confidence(roster)
+        for item in low_confidence:
+            await ws_manager.send_student(item["student_id"], {
+                "type": "FALLBACK_REQUIRED",
+                "class_id": str(resolved_class_id),
+                "message": FALLBACK_MESSAGE,
+                "ai_confidence": item["confidence"],
+                "detections": item["detections"],
+            })
+        await ws_manager.broadcast_teacher(str(resolved_class_id), {
+            "type": "FALLBACK_ALERT_SENT",
+            "count": len(low_confidence),
+            "students": low_confidence,
+        })
+        return {"status": "success", "message": "Fallback alerts sent", "students": low_confidence}
+    finally:
+        conn.close()
+
+
+@app.get("/hybrid_insight")
+async def hybrid_insight(class_id: str):
+    conn = get_db()
+    try:
+        resolved_class_id = int(class_id)
+        roster = class_roster(conn, resolved_class_id)
+        engine = get_engine(resolved_class_id)
+        state = engine.state(roster)
+        qr_count = conn.execute("""
+            SELECT COUNT(DISTINCT qs.student_id) AS total
+            FROM qr_scans qs
+            JOIN qr_sessions s ON s.session_id = qs.session_id
+            WHERE s.class_id = ? AND qs.verified = 1 AND qs.consumed = 1
+        """, (resolved_class_id,)).fetchone()["total"]
+        total = max(len(roster), 1)
+        ai_pct = round((state["high_confidence_count"] / total) * 100, 1)
+        qr_pct = round((qr_count / total) * 100, 1)
+        unresolved = state["low_confidence_count"]
+        if unresolved:
+            recommendation = "Trigger fallback QR for low-confidence students before ending the class."
+        else:
+            recommendation = "No fallback intervention is currently required."
+        return {
+            "status": "success",
+            "analytics": {
+                "ai_only_attendance_pct": ai_pct,
+                "qr_fallback_usage_pct": qr_pct,
+                "unresolved_students": unresolved,
+                "hybrid_recovery_count": qr_count,
+                "average_confidence_score": round(sum(s["score"] for s in state["students"]) / total, 3),
+            },
+            "ai_insight": {
+                "summary": f"AI has high confidence for {state['high_confidence_count']} of {len(roster)} enrolled students. QR fallback has verified {qr_count} students so far.",
+                "detected_anomaly": "Low-confidence cases remain" if unresolved else "None detected",
+                "recommendation": recommendation,
+                "confidence": "HIGH",
+            }
+        }
+    finally:
+        conn.close()
+
 @app.post("/verify")
 async def verify(student_id: str = Form(...), secret_code: str = Form(...), photo: UploadFile = File(...), class_id: str = Form(None)):
     print(f"DEBUG: Starting Anti-Cheat Pipeline for ID: {student_id}, class_id: {class_id}")
     conn = get_db()
     temp_path = f"verify_{student_id}.jpg"
     try:
-        # 0. Check for Active Session
-        session = conn.execute("SELECT class_id FROM active_sessions WHERE (secret_code = ? OR class_id = ?) AND is_active = 1", (secret_code, class_id)).fetchone()
-        if not session:
-            return {"status": "error", "message": "Invalid/Expired QR Code"}
-        
-        resolved_class_id = session['class_id']
+        # 0. Check deterministic QR validity first. JWT path is the new hybrid fallback.
+        qr_verified = False
+        try:
+            token_preview = decode_jwt(secret_code)
+            already_done = conn.execute(
+                "SELECT id FROM attendance_logs WHERE student_id = ? AND class_id = ? AND status LIKE 'Present%' LIMIT 1",
+                (student_id, int(token_preview["class_id"])),
+            ).fetchone()
+            if already_done:
+                return {"status": "success", "message": "Already marked present! ✅"}
+            qr_result = verify_qr_for_student(conn, secret_code, student_id)
+            resolved_class_id = qr_result["class_id"]
+            qr_verified = True
+        except ValueError as qr_err:
+            # Backward compatibility for any old active CLASS_VERIFY code.
+            session = conn.execute("SELECT class_id FROM active_sessions WHERE (secret_code = ? OR class_id = ?) AND is_active = 1", (secret_code, class_id)).fetchone()
+            if not session:
+                return {"status": "error", "message": f"Invalid/Expired QR Code: {str(qr_err)}"}
+            resolved_class_id = session['class_id']
 
         # 1. ANTI-CHEAT: Check if student is already marked present for this class
         existing = conn.execute("SELECT id FROM attendance_logs WHERE student_id = ? AND class_id = ? AND status LIKE 'Present%'", (student_id, resolved_class_id)).fetchone()
@@ -573,11 +1150,21 @@ async def verify(student_id: str = Form(...), secret_code: str = Form(...), phot
         distance = res.get("distance", 1.0)
         is_match = distance < 0.4
         print(f"DEBUG: Face distance = {distance:.4f}, match = {is_match}, total time = {time.time()-t0:.1f}s")
-        status = "Present - Verified ✅" if is_match else "Rejected - Face Mismatch ❌"
+        status = "Present - Hybrid QR+Face ✅" if is_match else "Rejected - Face Mismatch ❌"
+        source = "HYBRID_RECONCILED" if qr_verified and is_match else "FACE_MISMATCH"
         
-        conn.execute("INSERT INTO attendance_logs (student_id, class_id, status) VALUES (?, ?, ?)", 
-                     (student_id, resolved_class_id, status))
+        conn.execute(
+            "INSERT INTO attendance_logs (student_id, class_id, status, source, confidence_score) VALUES (?, ?, ?, ?, ?)",
+            (student_id, resolved_class_id, status, source, max(0.0, round(1.0 - float(distance), 4))),
+        )
         conn.commit()
+        if is_match:
+            await ws_manager.broadcast_teacher(str(resolved_class_id), {
+                "type": "QR_VERIFIED",
+                "student_id": student_id,
+                "class_id": str(resolved_class_id),
+                "source": source,
+            })
         return {"status": "success" if is_match else "error", "message": status}
     except Exception as e:
         print(f"ERROR: [verify] {type(e).__name__}: {str(e)}")

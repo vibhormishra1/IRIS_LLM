@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { QRCodeSVG } from "qrcode.react";
 
 const API_BASE = `http://${window.location.hostname}:8000`;
@@ -12,7 +12,10 @@ function Teacher({ onBack, mode, onLogin, user: passedUser, showNotification }) 
   const [qrCode, setQrCode] = useState("");
   const [attendance, setAttendance] = useState([]);
   const [pastClasses, setPastClasses] = useState([]);
-  const [timeLeft, setTimeLeft] = useState(20);
+  const [timeLeft, setTimeLeft] = useState(30);
+  const [qrTtl, setQrTtl] = useState(30);
+  const [hybridStatus, setHybridStatus] = useState(null);
+  const [hybridInsight, setHybridInsight] = useState(null);
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 768);
 
   useEffect(() => {
@@ -83,6 +86,8 @@ function Teacher({ onBack, mode, onLogin, user: passedUser, showNotification }) 
     if (data.status === "success") {
       setActiveClass({ id: data.class_id, name: generatedName });
       setQrCode(data.code);
+      setQrTtl(data.qr_ttl || 30);
+      setTimeLeft(data.qr_ttl || 30);
       setModeState("active_class");
     } else {
       showNotification(data.message || "Failed to start session. Check backend logs.", "error");
@@ -113,17 +118,62 @@ function Teacher({ onBack, mode, onLogin, user: passedUser, showNotification }) 
               apiCall("/generate_code")
             ]);
             if (attData.logs) setAttendance(attData.logs);
-            if (qrData.code) setQrCode(qrData.code);
+            if (qrData.code) {
+              setQrCode(qrData.code);
+              setQrTtl(qrData.ttl || 30);
+            }
           };
           refresh();
-          return 20;
+          return qrTtl || 30;
         }
         return prev - 1;
       });
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [modeState]); // Removed apiCall dependency
+  }, [modeState, apiCall, qrTtl]);
+
+  const refreshHybridStatus = useCallback(async () => {
+    if (!activeClass) return;
+    const [status, insight] = await Promise.all([
+      apiCall(`/hybrid_status?class_id=${activeClass.id}`),
+      apiCall(`/hybrid_insight?class_id=${activeClass.id}`)
+    ]);
+    if (status.status === "success") setHybridStatus(status);
+    if (insight.status === "success") setHybridInsight(insight);
+  }, [activeClass, apiCall]);
+
+  useEffect(() => {
+    if (modeState !== "active_class" || !activeClass) return;
+    refreshHybridStatus();
+    const wsProtocol = window.location.protocol === "https:" ? "wss" : "ws";
+    const socket = new WebSocket(`${wsProtocol}://${window.location.hostname}:8000/ws/class/${activeClass.id}`);
+    socket.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.type === "QR_VERIFIED") {
+          showNotification(`Fallback verified: ${payload.student_id}`, "success");
+        }
+        refreshHybridStatus();
+      } catch (err) {
+        console.warn("Hybrid websocket parse failed", err);
+      }
+    };
+    return () => socket.close();
+  }, [modeState, activeClass, refreshHybridStatus, showNotification]);
+
+  const triggerFallback = async () => {
+    if (!activeClass) return;
+    const formData = new FormData();
+    formData.append("class_id", activeClass.id);
+    const data = await apiCall("/trigger_fallback", "POST", formData);
+    if (data.status === "success") {
+      showNotification(`Fallback sent to ${data.students.length} students`, "success");
+      refreshHybridStatus();
+    } else {
+      showNotification(data.message || "Fallback trigger failed", "error");
+    }
+  };
 
   const Header = ({ title, subtitle }) => (
     <div style={{ padding: '30px', paddingBottom: '20px' }}>
@@ -181,10 +231,35 @@ function Teacher({ onBack, mode, onLogin, user: passedUser, showNotification }) 
           <div style={{ marginTop: '30px' }}>
              <div style={{ fontSize: '0.7rem', fontWeight: 900, letterSpacing: '4px', opacity: 0.5, marginBottom: '10px' }}>EXPIRES IN: {timeLeft}s</div>
              <div style={{ width: '100px', height: '4px', background: 'rgba(255,255,255,0.05)', borderRadius: '2px', margin: '0 auto 15px', position: 'relative', overflow: 'hidden' }}>
-                <div style={{ position: 'absolute', top: 0, left: 0, height: '100%', background: 'var(--accent)', width: `${(timeLeft/20)*100}%`, transition: 'width 1s linear' }}></div>
+                <div style={{ position: 'absolute', top: 0, left: 0, height: '100%', background: 'var(--accent)', width: `${(timeLeft/(qrTtl || 30))*100}%`, transition: 'width 1s linear' }}></div>
              </div>
-             <div style={{ fontSize: '1.8rem', fontWeight: 950, letterSpacing: '2px', color: 'var(--accent)' }}>{qrCode.split('_').pop()}</div>
+             <div style={{ fontSize: '0.65rem', fontWeight: 900, letterSpacing: '2px', color: 'var(--accent)', maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>SIGNED HYBRID QR</div>
           </div>
+          <div style={{ width: '100%', marginTop: '24px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+            <button onClick={triggerFallback} style={{ padding: '14px', background: 'rgba(245,158,11,0.14)', color: 'var(--accent-orange)', border: '1px solid rgba(245,158,11,0.35)', borderRadius: '14px', fontWeight: 950, fontSize: '0.7rem', cursor: 'pointer' }}>SEND FALLBACK</button>
+            <button onClick={refreshHybridStatus} style={{ padding: '14px', background: 'rgba(99,102,241,0.14)', color: 'var(--accent)', border: '1px solid rgba(99,102,241,0.35)', borderRadius: '14px', fontWeight: 950, fontSize: '0.7rem', cursor: 'pointer' }}>REFRESH AI</button>
+          </div>
+          {hybridStatus && (
+            <div style={{ width: '100%', marginTop: '18px', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+              {[
+                ['AI HIGH', hybridStatus.high_confidence_count],
+                ['LOW', hybridStatus.low_confidence_count],
+                ['QR', hybridStatus.qr_verified_count]
+              ].map(([label, value]) => (
+                <div key={label} style={{ padding: '12px 8px', background: 'rgba(255,255,255,0.04)', borderRadius: '14px', border: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: '0.5rem', opacity: 0.5, fontWeight: 950 }}>{label}</div>
+                  <div style={{ fontSize: '1.1rem', fontWeight: 950 }}>{value || 0}</div>
+                </div>
+              ))}
+            </div>
+          )}
+          {hybridInsight?.ai_insight && (
+            <div style={{ width: '100%', marginTop: '14px', textAlign: 'left', padding: '16px', background: 'rgba(255,255,255,0.035)', border: '1px solid var(--border)', borderRadius: '18px' }}>
+              <div style={{ fontSize: '0.55rem', fontWeight: 950, letterSpacing: '2px', opacity: 0.5, marginBottom: '8px' }}>IRIS AI SUMMARY</div>
+              <div style={{ fontSize: '0.78rem', lineHeight: 1.45, fontWeight: 700 }}>{hybridInsight.ai_insight.summary}</div>
+              <div style={{ marginTop: '8px', color: 'var(--accent)', fontSize: '0.72rem', fontWeight: 900 }}>{hybridInsight.ai_insight.recommendation}</div>
+            </div>
+          )}
         </div>
 
         {/* Live Logs */}
@@ -209,7 +284,9 @@ function Teacher({ onBack, mode, onLogin, user: passedUser, showNotification }) 
           </div>
           <footer style={{ padding: '20px', borderTop: '1px solid var(--border)' }}>
              <button 
-               onClick={async () => { 
+               onClick={async (e) => {
+                 e.currentTarget.disabled = true;
+                 e.currentTarget.textContent = "FINALIZING...";
                  setIsLoading(true);
                  await apiCall("/end_class", "POST");
                  setIsLoading(false);
@@ -217,9 +294,9 @@ function Teacher({ onBack, mode, onLogin, user: passedUser, showNotification }) 
                  setActiveClass(null); 
                }} 
                disabled={isLoading} 
-               style={{ width: '100%', padding: '18px', background: 'rgba(255,255,255,0.05)', color: 'var(--error)', border: '1px solid var(--border)', borderRadius: '12px', fontWeight: 900, cursor: isLoading ? 'not-allowed' : 'pointer' }}
+               style={{ width: '100%', padding: '18px', background: 'rgba(255,255,255,0.05)', color: 'var(--error)', border: '1px solid var(--border)', borderRadius: '12px', fontWeight: 900, cursor: isLoading ? 'not-allowed' : 'pointer', transition: 'all 0.2s' }}
              >
-               {isLoading ? 'ENDING...' : 'STOP CLASS'}
+               {isLoading ? 'FINALIZING...' : 'FINALIZE CLASS'}
              </button>
           </footer>
         </div>

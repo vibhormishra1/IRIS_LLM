@@ -16,6 +16,7 @@ function Student({ onBack, mode, onLogin, user: passedUser, showNotification }) 
   const [selectedCert, setSelectedCert] = useState(null);
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 768);
   const [verifyTimer, setVerifyTimer] = useState(15);
+  const [fallbackAlert, setFallbackAlert] = useState(null);
 
   const PrettyNames = {
     "AI_ML": "AI & Machine Learning",
@@ -88,6 +89,24 @@ function Student({ onBack, mode, onLogin, user: passedUser, showNotification }) 
   const scannerRef = useRef(null);
 
   useEffect(() => {
+    if (!student?.id) return;
+    const wsProtocol = window.location.protocol === "https:" ? "wss" : "ws";
+    const socket = new WebSocket(`${wsProtocol}://${window.location.hostname}:8000/ws/student/${student.id}`);
+    socket.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.type === "FALLBACK_REQUIRED") {
+          setFallbackAlert(payload);
+          showNotification(payload.message || "Backup QR required", "error");
+        }
+      } catch (err) {
+        console.warn("Student websocket parse failed", err);
+      }
+    };
+    return () => socket.close();
+  }, [student, showNotification]);
+
+  useEffect(() => {
     let html5QrCode = null;
 
     if (view === "scanner" && !scanResult) {
@@ -105,7 +124,7 @@ function Student({ onBack, mode, onLogin, user: passedUser, showNotification }) 
               if (isLoading) return;
               setIsLoading(true);
               
-              const data = await apiCall(`/validate_code?code=${result}`);
+              const data = await apiCall(`/validate_code?code=${encodeURIComponent(result)}`);
               if (data.status === "success") {
                 setScanResult(result);
                 setLockedClassId(data.class_id);
@@ -113,7 +132,7 @@ function Student({ onBack, mode, onLogin, user: passedUser, showNotification }) 
                   await html5QrCode.stop().catch(e => console.warn("Stop failed:", e));
                 }
               } else { 
-                showNotification("Invalid session code", "error"); 
+                showNotification(data.message || "Invalid session code", "error"); 
               }
               setIsLoading(false);
             }
@@ -133,7 +152,9 @@ function Student({ onBack, mode, onLogin, user: passedUser, showNotification }) 
         }
       }
     };
-  }, [view, scanResult]); // Removed apiCall and showNotification to prevent flicker/restart
+  // Scanner lifecycle is intentionally keyed only to view/result; adding callback deps restarts the camera mid-scan.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, scanResult]);
 
   const verify = useCallback(async () => {
     if (isLoading) return;
@@ -534,10 +555,18 @@ function Student({ onBack, mode, onLogin, user: passedUser, showNotification }) 
     <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }} className="animate-fade">
       <Header title="IRIS Student" subtitle={`Authenticated: ${student.name}`} />
       <main style={{ flex: 1, padding: '20px', display: 'flex', flexDirection: 'column', gap: '20px', paddingBottom: '100px' }}>
+         {fallbackAlert && (
+           <div className="glass hud-border" style={{ padding: '24px', borderRadius: '28px', background: 'rgba(245,158,11,0.14)', border: '1px solid rgba(245,158,11,0.35)' }}>
+             <div style={{ fontSize: '0.62rem', fontWeight: 950, letterSpacing: '2px', color: 'var(--accent-orange)', marginBottom: '8px' }}>BACKUP VERIFICATION REQUIRED</div>
+             <h3 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 950 }}>AI verification incomplete</h3>
+             <p style={{ margin: '8px 0 18px', opacity: 0.75, fontSize: '0.85rem', fontWeight: 700 }}>{fallbackAlert.message}</p>
+             <button onClick={() => { setFallbackAlert(null); setView('scanner'); }} style={{ width: '100%', padding: '16px', background: 'var(--accent-orange)', color: '#000', border: 'none', borderRadius: '14px', fontWeight: 950, cursor: 'pointer' }}>SCAN BACKUP QR</button>
+           </div>
+         )}
          <div onClick={() => setView('scanner')} className="glass hud-border" style={{ padding: '40px 30px', borderRadius: '32px', textAlign: 'center', cursor: 'pointer', background: 'linear-gradient(135deg, var(--accent), #4f46e5)', color: '#fff' }}>
 
             <h2 style={{ fontSize: '1.5rem', fontWeight: 950, margin: 0 }}>SCAN QR</h2>
-            <p style={{ opacity: 0.8, fontWeight: 700, fontSize: '0.8rem' }}>TAP TO START ATTENDANCE SCAN</p>
+            <p style={{ opacity: 0.8, fontWeight: 700, fontSize: '0.8rem' }}>TAP TO START HYBRID QR VERIFICATION</p>
          </div>
 
          <div onClick={fetchAnalytics} className="glass hud-border" style={{ padding: '30px', borderRadius: '24px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '20px' }}>
